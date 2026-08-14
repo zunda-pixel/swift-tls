@@ -2,7 +2,7 @@
 Scope/role: the TLS/DTLS 1.3/1.2 session facade (`Sources/TLS`) over the canonical
 `swift-ssl` mechanisms; depended on by libp2p, WebRTC, and peer-connectivity for
 secure transport.
-Last reviewed: 2026-08-12
+Last reviewed: 2026-08-14
 
 Invariants and design intent that the code does not state structurally. Read this
 before changing the facade (`Sources/TLS`) or the engines. The currency is
@@ -27,8 +27,7 @@ backward-compatibility obligation to the old `Data` / `TLSConnection` API.
   package does not own a second TLS/DTLS wire, handshake, replay, or record
   implementation or a fallback backend.
 
-The workspace source of truth is
-[`SECURE_TRANSPORT_ARCHITECTURE.md`](../../../../SECURE_TRANSPORT_ARCHITECTURE.md).
+This document is the repository-local source of truth for the package boundary.
 
 ## Three-tier layering (why, not just what)
 

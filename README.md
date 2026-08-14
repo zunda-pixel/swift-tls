@@ -2,7 +2,7 @@
 
 Pure Swift session facade for TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)), DTLS 1.2 WebRTC ([RFC 6347](https://www.rfc-editor.org/rfc/rfc6347)), and QUIC TLS. The currency is `[UInt8]` / `Span<UInt8>`; this is an Embedded-first package.
 
-> **Release status.** Current release: `2.0.0`.
+> **Release status.** Current release: `2.0.1`.
 
 ## Ecosystem responsibility
 
@@ -29,9 +29,7 @@ contracts; this package owns the public session contracts above it.
 All TLS/DTLS wire codecs, transcript/key schedule, handshake, replay, flight,
 cookie, exporter, and record mechanisms are owned by `swift-ssl`. This package
 only adapts those mechanisms to session configuration, caller-owned transport
-bytes, timers, identity/trust capabilities, and one typed facade error. See the
-[workspace secure-transport architecture](../../SECURE_TRANSPORT_ARCHITECTURE.md)
-for the ownership contract.
+bytes, timers, identity/trust capabilities, and one typed facade error.
 
 ## Features
 
@@ -110,7 +108,7 @@ Add swift-tls to your `Package.swift`:
 dependencies: [
     .package(
         url: "https://github.com/1amageek/swift-tls.git",
-        from: "2.0.0"
+        from: "2.0.1"
     ),
 ]
 ```
