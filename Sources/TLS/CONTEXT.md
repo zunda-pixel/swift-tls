@@ -2,7 +2,7 @@
 Scope/role: the TLS/DTLS 1.3/1.2 session facade (`Sources/TLS`) over the canonical
 `swift-ssl` mechanisms; depended on by libp2p, WebRTC, and peer-connectivity for
 secure transport.
-Last reviewed: 2026-08-06
+Last reviewed: 2026-08-12
 
 Invariants and design intent that the code does not state structurally. Read this
 before changing the facade (`Sources/TLS`) or the engines. The currency is
@@ -25,8 +25,7 @@ backward-compatibility obligation to the old `Data` / `TLSConnection` API.
   orchestration. Those responsibilities remain with its consumers.
 - The stream and DTLS facades use the canonical `swift-ssl` provider path. This
   package does not own a second TLS/DTLS wire, handshake, replay, or record
-  implementation. Unconfigured legacy directories are cleanup material, not a
-  supported backend or fallback path.
+  implementation or a fallback backend.
 
 The workspace source of truth is
 [`SECURE_TRANSPORT_ARCHITECTURE.md`](../../../../SECURE_TRANSPORT_ARCHITECTURE.md).
@@ -34,8 +33,8 @@ The workspace source of truth is
 ## Three-tier layering (why, not just what)
 
 - **Tier 1 — facade (`import TLS`).** The public stream/DTLS surface a normal caller
-  touches: `TLSClient` / `TLSServer` / `DTLSClient` / `DTLSServer`. Non-generic
-  (fixed to `TLSCryptoProvider`), one `TLSError`, `[UInt8]`/`Span<UInt8>`. Its job
+  touches: `TLSClient` / `TLSServer` / `DTLSClient` / `DTLSServer`. Non-generic,
+  one `TLSError`, `[UInt8]`/`Span<UInt8>`. Its job
   is to keep X.509 / Foundation / generics OFF the public surface and to be the
   thing that owns concurrency.
 - **Tier 2 — mechanisms (`swift-ssl`).** `SSLTLS`, `SSLDTLS`, and `SSLQUIC` own
@@ -115,8 +114,8 @@ The workspace source of truth is
   Embedded use the same `SSLX509` parser and trust contract. A target that lacks
   a required platform hook fails with a typed capability error; it never silently
   switches to a raw-public-key or host-only implementation.
-- **Every target uses the unified `TLSCryptoProvider` over swift-ssl.** Native,
-  WASM, and Embedded resolve the same Pure Swift provider. Target differences are
+- **Every target uses the same `SSLCryptoContracts` and `SSLCrypto` mechanisms.**
+  Native, WASM, and Embedded resolve the same Pure Swift implementation. Target differences are
   limited to platform allocation and synchronization implementations.
 
 ### Shared-state review matrix
@@ -172,6 +171,6 @@ flowchart LR
 
 - Host: use the pinned Swift 6.4 development snapshot (platform floor v26).
 - Normal WASI facade: use the matching Swift 6.4 WASM SDK with
-  `P2P_CORE_WASM=1 swift build --target TLS -c release`.
+  `SWIFT_NETWORKING_WASM=1 swift build --target TLS -c release`.
 - Embedded facade: use the matching Swift 6.4 Embedded WASM SDK with
-  `P2P_CORE_EMBEDDED=1 swift build --target TLS -c release`.
+  `SWIFT_NETWORKING_EMBEDDED=1 swift build --target TLS -c release`.

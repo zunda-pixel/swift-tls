@@ -36,7 +36,7 @@ public final class TLSClient: Sendable {
 
     public func startHandshake() throws(TLSError) -> [UInt8] {
         let output = try run { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.isOpen else { throw .invalidState }
             return try state.handshake.start()
         }
         return try CanonicalTLSProjection.bytesToSend(output)
@@ -47,7 +47,7 @@ public final class TLSClient: Sendable {
     /// External trust, credential, and signing callbacks run outside the
     /// session mutex and may suspend independently of the TLS state machine.
     public func receive(_ bytes: Span<UInt8>) throws(TLSError) -> TLSOutput {
-        guard !engine.withLock({ $0.closed }) else {
+        guard engine.withLock({ $0.closure.canReceiveRecords }) else {
             throw .connectionClosed
         }
         let established = engine.withLock { $0.handshake.isEstablished }
@@ -62,14 +62,14 @@ public final class TLSClient: Sendable {
     /// must be answered by the caller.
     public func receiveStep(_ bytes: Span<UInt8>) throws(TLSError) -> TLSOutput {
         return try runTransition { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.isOpen else { throw .invalidState }
             return try state.handshake.receiveRecordStep(bytes)
         }
     }
 
     /// Resumes the exact suspended TLS transition identified by `response.token`.
     public func resume(_ response: TLSCapabilityResponse) throws(TLSError) -> TLSOutput {
-        guard !engine.withLock({ $0.closed }) else {
+        guard engine.withLock({ $0.closure.isOpen }) else {
             throw .connectionClosed
         }
         let verificationInstant = engine.withLock { $0.verificationInstant }
@@ -77,7 +77,7 @@ public final class TLSClient: Sendable {
             verificationInstant: verificationInstant
         )
         return try runTransition { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.isOpen else { throw .invalidState }
             return try state.handshake.resume(coreResponse)
         }
     }
@@ -85,7 +85,7 @@ public final class TLSClient: Sendable {
     public func send(_ application: Span<UInt8>) throws(TLSError) -> [UInt8] {
         try requireEstablished()
         let output = try run { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.canSendApplicationData else { throw .invalidState }
             return try state.handshake.sendApplicationData(application)
         }
         return try CanonicalTLSProjection.bytesToSend(output)
@@ -101,7 +101,7 @@ public final class TLSClient: Sendable {
     ) throws(TLSError) -> [UInt8] {
         try requireEstablished()
         let output = try run { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.canSendApplicationData else { throw .invalidState }
             return try state.handshake.requestKeyUpdate(
                 requestPeerUpdate: requestPeerUpdate
             )
@@ -112,16 +112,16 @@ public final class TLSClient: Sendable {
     public func close() throws(TLSError) -> [UInt8] {
         try requireEstablished()
         let output = try run { state throws(TLS13HandshakeEngineError) in
-            guard !state.closed else { throw .invalidState }
+            guard state.closure.canSendApplicationData else { throw .invalidState }
             let output = try state.handshake.sendCloseNotify()
-            state.closed = true
+            state.closure.markLocalCloseSent()
             return output
         }
         return try CanonicalTLSProjection.bytesToSend(output)
     }
 
     public var isEstablished: Bool {
-        engine.withLock { $0.handshake.isEstablished && !$0.closed }
+        engine.withLock { $0.handshake.isEstablished && $0.closure.isOpen }
     }
 
     /// Takes the most recently received NewSessionTicket state exactly once.
@@ -152,7 +152,10 @@ public final class TLSClient: Sendable {
 
     private func requireEstablished() throws(TLSError) {
         let status = engine.withLock { state in
-            (closed: state.closed, established: state.handshake.isEstablished)
+            (
+                closed: !state.closure.canSendApplicationData,
+                established: state.handshake.isEstablished
+            )
         }
         if status.closed {
             throw .connectionClosed
@@ -186,7 +189,9 @@ public final class TLSClient: Sendable {
     ) throws(TLSError) -> TLSOutput {
         do {
             var transition = try engine.withLock { state in
-                guard !state.closed else { throw TLS13HandshakeEngineError.invalidState }
+                guard state.closure.isOpen else {
+                    throw TLS13HandshakeEngineError.invalidState
+                }
                 return try operation(&state)
             }
             while true {
@@ -207,7 +212,7 @@ public final class TLSClient: Sendable {
                         verificationInstant: verificationInstant
                     )
                     transition = try engine.withLock { state in
-                        guard !state.closed else {
+                        guard state.closure.isOpen else {
                             throw TLS13HandshakeEngineError.invalidState
                         }
                         return try state.handshake.resume(coreResponse)
@@ -240,7 +245,9 @@ public final class TLSClient: Sendable {
     ) throws(TLSError) -> TLSOutput {
         do {
             let result = try engine.withLock { state -> TLS13StreamRecordTransition in
-                if state.closed { throw TLS13HandshakeEngineError.invalidState }
+                if !state.closure.canReceiveRecords {
+                    throw TLS13HandshakeEngineError.invalidState
+                }
                 return try state.handshake.receiveApplicationRecordStep(bytes)
             }
             switch consume result {
@@ -262,7 +269,7 @@ public final class TLSClient: Sendable {
         } catch let error as TLSError {
             throw error
         } catch let error as TLS13HandshakeEngineError {
-            engine.withLock { $0.closed = true }
+            engine.withLock { $0.closure.markFailed() }
             throw error.facadeError
         } catch {
 #if hasFeature(Embedded)
@@ -303,7 +310,7 @@ public final class TLSClient: Sendable {
         } catch let error as TLSError {
             throw error
         } catch let error as TLS13HandshakeEngineError {
-            engine.withLock { $0.closed = true }
+            engine.withLock { $0.closure.markFailed() }
             throw error.facadeError
         } catch {
 #if hasFeature(Embedded)
@@ -373,10 +380,32 @@ public final class TLSClient: Sendable {
         _ alert: TLSAlert,
         state: inout TLSClientStorage
     ) throws(TLSError) -> TLSOutput {
-        state.closed = true
         if alert == .closeNotify {
-            return TLSOutput(peerClosed: true)
+            var response: [UInt8] = []
+            if !state.closure.localCloseSent {
+                do {
+                    let output = try state.handshake.sendCloseNotify()
+                    response = try CanonicalTLSProjection.bytesToSend(output)
+                    state.closure.markLocalCloseSent()
+                } catch let error as TLS13HandshakeEngineError {
+                    state.closure.markFailed()
+                    throw error.facadeError
+                } catch let error as TLSError {
+                    state.closure.markFailed()
+                    throw error
+                } catch {
+                    state.closure.markFailed()
+#if hasFeature(Embedded)
+                    throw .internalError(reason: "TLS close projection failed")
+#else
+                    throw .internalError(reason: String(describing: error))
+#endif
+                }
+            }
+            state.closure.markPeerCloseReceived()
+            return TLSOutput(bytesToSend: response, peerClosed: true)
         }
+        state.closure.markFailed()
         throw .fatalAlert(code: alert.rawValue, reason: "peer sent a TLS alert")
     }
 }
@@ -390,7 +419,7 @@ private struct TLSClientStorage: ~Copyable, Sendable {
     let certificateValidator:
         (@Sendable ([Certificate]) throws(TLSError) -> PeerIdentity?)?
     var pendingResumptionState: TLSResumptionState?
-    var closed = false
+    var closure = TLSStreamClosureState()
 
     init(
         handshake: consuming TLS13ClientHandshake,

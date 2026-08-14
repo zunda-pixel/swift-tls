@@ -3,7 +3,6 @@
 /// DTLS in this stack authenticates with an ECDSA P-256 certificate (WebRTC /
 /// libp2p convention). The identity carries the DER leaf certificate plus the
 /// raw 32-byte P-256 private key.
-import TLSCryptoProvider
 import SSLDTLS
 
 public struct DTLSConfiguration: Sendable {

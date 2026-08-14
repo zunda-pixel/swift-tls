@@ -4,6 +4,11 @@ import SSLCore
 import SSLCrypto
 import SSLTLS
 import SSLX509
+#if canImport(WASILibc)
+import NetworkingWASI
+#else
+import NetworkingPOSIX
+#endif
 
 /// Captures authenticated peer material without allowing callbacks to escape
 /// the session's synchronization boundary.
@@ -310,7 +315,7 @@ enum CanonicalTLSConversion {
 
     static func verificationInstant() throws(TLSError) -> VerificationInstant {
         do {
-            return try SystemWallClock().now()
+            return try TLSPlatformWallClock().now()
         } catch {
             throw .invalidConfiguration(reason: "wall clock unavailable")
         }

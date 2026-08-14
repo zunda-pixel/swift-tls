@@ -1,7 +1,7 @@
 /// Tier-1 DTLS 1.2 client over UDP datagrams.
 ///
-/// The non-generic facade fixed to the unified `TLSCryptoProvider`. It wraps the
-/// cored, Embedded-clean `DTLSClientEngine<TLSCryptoProvider>` (in swift-ssl)
+/// The non-generic facade wraps the cored, Embedded-clean `DTLSClientEngine`
+/// (in swift-ssl)
 /// and presents a `[UInt8]`/`Span<UInt8>` surface with a single `TLSError`. The
 /// datagram methods return `[[UInt8]]` (a list of datagrams to send), matching
 /// DTLS's record-per-datagram model.
@@ -17,7 +17,6 @@
 /// ECDHE, signature verification, CertificateVerify signing, and cookie handling
 /// are injected by the single portable strategy owned by this facade.
 import Synchronization
-import TLSCryptoProvider
 import SSLDTLS
 import DTLSWireCore
 
@@ -27,9 +26,9 @@ public final class DTLSClient: Sendable {
     /// Creates a DTLS client with the given configuration.
     public init(configuration: DTLSConfiguration) throws(TLSError) {
         let engineConfig = try configuration.makeDTLSEngineConfiguration()
-        let created: DTLSClientEngine<TLSCryptoProvider>
+        let created: DTLSClientEngine
         do {
-            created = try DTLSClientEngine<TLSCryptoProvider>(configuration: engineConfig)
+            created = try DTLSClientEngine(configuration: engineConfig)
         } catch {
             throw TLSError.fromDTLSEngine(error)
         }
@@ -132,7 +131,7 @@ public final class DTLSClient: Sendable {
     /// single facade `TLSError`. The facade is the caller that locks. The engine
     /// only throws `DTLSEngineError`, so the closure is typed-throws (Embedded-clean).
     private func run<R: Sendable>(
-        _ body: (inout DTLSClientEngine<TLSCryptoProvider>) throws(DTLSEngineError) -> R
+        _ body: (inout DTLSClientEngine) throws(DTLSEngineError) -> R
     ) throws(TLSError) -> R {
         do {
             return try engine.withLock { engine in
@@ -144,12 +143,12 @@ public final class DTLSClient: Sendable {
     }
 }
 
-/// A concrete facade-owned layout for the provider-specialized engine.
+/// A concrete facade-owned layout for the DTLS engine.
 ///
 /// Normal Swift 6.4 WASM must not ask `Mutex<Value>` to dynamically materialize
 /// the value witness table for a cross-module generic engine specialization. This
-/// one-field concrete owner gives the lock a statically emitted layout while the
+/// This one-field concrete owner gives the lock a statically emitted layout while the
 /// protected state and mutation entry point remain identical on every target.
 private struct DTLSClientEngineStorage: Sendable {
-    var value: DTLSClientEngine<TLSCryptoProvider>
+    var value: DTLSClientEngine
 }

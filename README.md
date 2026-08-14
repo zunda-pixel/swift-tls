@@ -2,7 +2,7 @@
 
 Pure Swift session facade for TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)), DTLS 1.2 WebRTC ([RFC 6347](https://www.rfc-editor.org/rfc/rfc6347)), and QUIC TLS. The currency is `[UInt8]` / `Span<UInt8>`; this is an Embedded-first package.
 
-> **Release status.** Current release: `1.3.3`.
+> **Release status.** Current release: `2.0.0`.
 
 ## Ecosystem responsibility
 
@@ -18,10 +18,11 @@ flowchart TD
     WebRTC["swift-webrtc"] --> Sessions
     QUIC["swift-quic"] --> Sessions
     Sessions --> SSL["swift-ssl"]
-    SSL --> Types["swift-tls-types / TLSTypes"]
+    SSL --> Networking["swift-networking"]
+    Networking --> Types["TLSTypes"]
 ```
 
-`swift-tls-types` owns only shared TLS vocabulary. `swift-ssl` owns
+`swift-networking/TLSTypes` owns only shared TLS vocabulary. `swift-ssl` owns
 cryptography, PKI, protocol mechanisms, and ownership-backed secret/borrow
 contracts; this package owns the public session contracts above it.
 
@@ -69,8 +70,8 @@ for the ownership contract.
 
 ### Cryptographic backend
 
-The unified crypto provider uses `swift-ssl/SSLCrypto` through the shared
-`P2PCoreCrypto` contracts on Native, WASM, and Embedded. Certificate parsing and
+The unified crypto provider uses `swift-ssl/SSLCrypto` through
+`SSLCryptoContracts` on Native, WASM, and Embedded. Certificate parsing and
 fingerprint binding are supplied by the caller (WebRTC owns its signaling-bound
 identity policy); this facade does not select BoringSSL, CryptoKit, or a host-only
 certificate backend.
@@ -109,7 +110,7 @@ Add swift-tls to your `Package.swift`:
 dependencies: [
     .package(
         url: "https://github.com/1amageek/swift-tls.git",
-        from: "1.3.3"
+        from: "2.0.0"
     ),
 ]
 ```
@@ -134,13 +135,13 @@ The facade's release runtime path is exercised by the WebRTC portable probe,
 which drives the `TLS` product through a mutual DTLS-SRTP/H.264 round trip. The
 cores (engine / wire / crypto schedule / provider) and the facade are dual-built;
 the portable facade accepts the same DER + raw-key identity contract as Native,
-with `P2PCoreDER` SPKI extraction and fail-closed validation. `FacadeLock` is the
+with `SSLASN1`/`SSLX509` SPKI extraction and fail-closed validation. `FacadeLock` is the
 same `Synchronization.Mutex` contract on Native, WASM, and Embedded.
 
 ```bash
 # Normal WASI (run from this package directory)
 TOOLCHAINS=org.swift.64202607231a \
-P2P_CORE_WASM=1 \
+SWIFT_NETWORKING_WASM=1 \
 swift run \
     --package-path ../swift-webrtc \
     --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-23-a_wasm \
@@ -150,7 +151,7 @@ swift run \
 
 # Embedded WASI (run from this package directory)
 TOOLCHAINS=org.swift.64202607231a \
-P2P_CORE_EMBEDDED=1 \
+SWIFT_NETWORKING_EMBEDDED=1 \
 swift run \
     --package-path ../swift-webrtc \
     --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-23-a_wasm-embedded \
@@ -173,8 +174,9 @@ swift run \
 - WebRTC callers configure `DTLSSRTPConfiguration`, read the authenticated
   `negotiatedSRTPProtectionProfile`, and derive directional material with
   `srtpKeyingMaterial()` only after the handshake is established.
-- `P2PCoreBytes` and `P2PCoreCrypto` are owned and published by `swift-ssl`;
-  `P2PCrypto` remains the policy/provider adapter from `swift-p2p-core`.
+- `NetworkingCore` owns shared bytes, `SSLCryptoContracts` owns primitive
+  protocols, and `SSLCrypto.DefaultCryptoProvider` is the concrete portable
+  provider. This package does not re-export compatibility products.
 
 ## Quick Start
 
@@ -355,9 +357,9 @@ Tier 2  MECHANISMS (owned by swift-ssl; imported by the facade)
     value type, caller-locked, Embedded-clean, typed throws
     DTLS 1.2 wire, handshake, record, replay, flight, cookie, and exporter
     behavior is implemented only in SSLDTLS
-  TLSCryptoProvider (target) : a type-specialized view of
-    the shared P2PCoreCrypto contracts, backed by swift-ssl/SSLCrypto for every
-    primitive. P-256/P-384 ECDSA schemes emit DER for CertificateVerify
+  TLS mechanism adapters : type-specialized views of
+    SSLCryptoContracts, backed by swift-ssl/SSLCrypto for every primitive.
+    P-256/P-384 ECDSA schemes emit DER for CertificateVerify
     (RFC 8446 §4.2.3); the explicit Raw* schemes emit fixed-width r || s.
 
 Tier 3  POLICY ADAPTERS (this package)

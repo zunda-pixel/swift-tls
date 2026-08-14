@@ -2,9 +2,9 @@
 import PackageDescription
 
 // Embedded toggle controls the experimental Embedded feature + WMO for the
-// Embedded-clean cores. Lifetimes is enabled in BOTH modes because Span-returning
-// members of the P2PCoreBytes dependency require @_lifetime.
-let embeddedEnabled = Context.environment["P2P_CORE_EMBEDDED"] == "1"
+// portable session layer. Lifetimes is enabled in both modes because the public
+// byte boundary uses scoped Span borrows from swift-networking.
+let embeddedEnabled = Context.environment["SWIFT_NETWORKING_EMBEDDED"] == "1"
 
 let coreSettings: [SwiftSetting] = {
     var s: [SwiftSetting] = [.enableExperimentalFeature("Lifetimes")]
@@ -14,44 +14,25 @@ let coreSettings: [SwiftSetting] = {
     return s
 }()
 
-// The canonical Stream/QUIC/DTLS mechanisms are backed directly by swift-ssl on
-// every target. This package owns only session configuration and transport
-// adapters; protocol state machines and wire/record mechanisms live in swift-ssl.
-let cryptoProviderDependencies: [Target.Dependency] = {
-    let d: [Target.Dependency] = [
-        .product(name: "P2PCoreCrypto", package: "swift-ssl"),
-        .product(name: "P2PCoreBytes", package: "swift-ssl"),
-        .product(name: "P2PCoreDER", package: "swift-p2p-core"),
-        .product(name: "P2PCrypto", package: "swift-p2p-core"),
-        .product(name: "SSLCore", package: "swift-ssl"),
-        .product(name: "SSLCrypto", package: "swift-ssl"),
-        .product(name: "SSLDTLS", package: "swift-ssl"),
-        .product(name: "DTLSRecord", package: "swift-ssl"),
-        .product(name: "DTLSHandshake", package: "swift-ssl"),
-        .product(name: "TLSWire", package: "swift-ssl"),
-    ]
-    return d
-}()
-
 // The Tier-1 facade's dependencies are the same on Native, WASM, and Embedded.
 // Stream TLS and DTLS 1.2 both use swift-ssl-owned mechanisms; this package only
 // supplies session configuration, the concrete crypto strategy, and the
 // caller-side Mutex.
 let facadeDependencies: [Target.Dependency] = {
     var d: [Target.Dependency] = [
-        "TLSCryptoProvider",
-        .product(name: "TLSTypes", package: "swift-tls-types"),
+        .product(name: "NetworkingCore", package: "swift-networking"),
+        .product(name: "NetworkingPOSIX", package: "swift-networking"),
+        .product(name: "NetworkingWASI", package: "swift-networking"),
+        .product(name: "TLSTypes", package: "swift-networking"),
         .product(name: "TLSWire", package: "swift-ssl"),
         .product(name: "DTLSWire", package: "swift-ssl"),
         .product(name: "DTLSHandshake", package: "swift-ssl"),
         .product(name: "DTLSRecord", package: "swift-ssl"),
         .product(name: "SSLDTLS", package: "swift-ssl"),
-        .product(name: "P2PCoreBytes", package: "swift-ssl"),
-        .product(name: "P2PCoreCrypto", package: "swift-ssl"),
-        .product(name: "P2PCoreDER", package: "swift-p2p-core"),
     ]
     d += [
         .product(name: "SSLCore", package: "swift-ssl"),
+        .product(name: "SSLCryptoContracts", package: "swift-ssl"),
         .product(name: "SSLCrypto", package: "swift-ssl"),
         .product(name: "SSLASN1", package: "swift-ssl"),
         .product(name: "SSLX509", package: "swift-ssl"),
@@ -69,17 +50,10 @@ var packageProducts: [Product] = [
 ]
 
 var packageTargets: [Target] = [
-        // ---- Unified Pure Swift crypto provider (dual-build: host + Embedded) ----
-        .target(
-            name: "TLSCryptoProvider",
-            dependencies: cryptoProviderDependencies,
-            path: "Sources/TLSCryptoProvider",
-            swiftSettings: coreSettings
-        ),
         // ---- Tier-1 facade: TLSClient/TLSServer/DTLSClient/DTLSServer ----
         // The only public-facing stream/DTLS module a normal user imports. It
-        // is fixed to `TLSCryptoProvider`, uses [UInt8]/Span<UInt8> at the
-        // compatibility boundary, and exposes one typed error family.
+        // uses owned values and scoped Span borrows at the boundary, and exposes
+        // one typed error family.
         // All targets use the same swift-ssl certificate and signing path. The
         // platform implementation may specialize allocation or synchronization,
         // but the session contract and ownership semantics do not change.
@@ -96,7 +70,11 @@ var packageTargets: [Target] = [
             name: "QUICTLS",
             dependencies: [
                 .product(name: "SSLCore", package: "swift-ssl"),
+                .product(name: "SSLCrypto", package: "swift-ssl"),
                 .product(name: "SSLQUIC", package: "swift-ssl"),
+                .product(name: "SSLTLS", package: "swift-ssl"),
+                .product(name: "SSLX509", package: "swift-ssl"),
+                .product(name: "TLSTypes", package: "swift-networking"),
             ],
             path: "Sources/QUICTLS",
             swiftSettings: coreSettings
@@ -105,7 +83,7 @@ var packageTargets: [Target] = [
             name: "swift-tls-facade-validation",
             dependencies: [
                 "TLS",
-                .product(name: "P2PCoreBytes", package: "swift-ssl"),
+                .product(name: "NetworkingCore", package: "swift-networking"),
                 .product(name: "SSLCrypto", package: "swift-ssl"),
             ],
             path: "Validation/Targets/FacadeValidation",
@@ -115,7 +93,8 @@ var packageTargets: [Target] = [
             name: "TLSCanonicalTests",
             dependencies: [
                 "TLS",
-                "TLSCryptoProvider",
+                .product(name: "NetworkingCore", package: "swift-networking"),
+                .product(name: "SSLCrypto", package: "swift-ssl"),
                 .product(name: "SSLDTLS", package: "swift-ssl"),
                 .product(name: "DTLSWire", package: "swift-ssl"),
                 .product(name: "DTLSRecord", package: "swift-ssl"),
@@ -152,15 +131,11 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/1amageek/swift-ssl.git",
-            from: "0.1.1"
+            .upToNextMinor(from: "0.2.0")
         ),
         .package(
-            url: "https://github.com/1amageek/swift-tls-types.git",
-            from: "0.1.0"
-        ),
-        .package(
-            url: "https://github.com/1amageek/swift-p2p-core.git",
-            from: "0.3.2"
+            url: "https://github.com/1amageek/swift-networking.git",
+            .upToNextMinor(from: "0.1.0")
         ),
     ],
     targets: packageTargets

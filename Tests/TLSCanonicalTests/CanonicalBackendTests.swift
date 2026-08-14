@@ -1,126 +1,8 @@
 import Testing
 import TLS
-import TLSCryptoProvider
-import DTLSRecordCore
 import DTLSWireCore
 import SSLCrypto
 import Synchronization
-
-@Test
-func pureSwiftProviderSignsAndVerifies() throws {
-    let signing = try TLSCryptoProvider.P256Signature.generateSigningKey()
-    let verifying = TLSCryptoProvider.P256Signature.verifyingKey(for: signing)
-    let message = Array("canonical swift-ssl".utf8)
-    let signature = try TLSCryptoProvider.P256Signature.sign(message.span, with: signing)
-
-    let valid = signature.withUnsafeBufferPointer { signatureBuffer in
-        message.withUnsafeBufferPointer { messageBuffer in
-            TLSCryptoProvider.P256Signature.isValid(
-                signature: Span(_unsafeElements: signatureBuffer),
-                for: Span(_unsafeElements: messageBuffer),
-                with: verifying
-            )
-        }
-    }
-    #expect(valid)
-
-    var modified = message
-    modified[0] ^= 1
-    let modifiedValid = signature.withUnsafeBufferPointer { signatureBuffer in
-        modified.withUnsafeBufferPointer { messageBuffer in
-            TLSCryptoProvider.P256Signature.isValid(
-                signature: Span(_unsafeElements: signatureBuffer),
-                for: Span(_unsafeElements: messageBuffer),
-                with: verifying
-            )
-        }
-    }
-    #expect(!modifiedValid)
-}
-
-@Test
-func pureSwiftProviderP384SignsAndVerifies() throws {
-    let signing = try TLSCryptoProvider.P384Signature.generateSigningKey()
-    let verifying = TLSCryptoProvider.P384Signature.verifyingKey(for: signing)
-    let message = Array("canonical swift-ssl P-384".utf8)
-    let signature = try TLSCryptoProvider.P384Signature.sign(message.span, with: signing)
-    let valid = signature.withUnsafeBufferPointer { signatureBuffer in
-        message.withUnsafeBufferPointer { messageBuffer in
-            TLSCryptoProvider.P384Signature.isValid(
-                signature: Span(_unsafeElements: signatureBuffer),
-                for: Span(_unsafeElements: messageBuffer),
-                with: verifying
-            )
-        }
-    }
-    #expect(valid)
-
-    var modified = message
-    modified[0] ^= 1
-    let modifiedValid = signature.withUnsafeBufferPointer { signatureBuffer in
-        modified.withUnsafeBufferPointer { messageBuffer in
-            TLSCryptoProvider.P384Signature.isValid(
-                signature: Span(_unsafeElements: signatureBuffer),
-                for: Span(_unsafeElements: messageBuffer),
-                with: verifying
-            )
-        }
-    }
-    #expect(!modifiedValid)
-}
-
-@Test
-func pureSwiftProviderRoundTripsAEAD() throws {
-    let key = [UInt8](repeating: 0x42, count: 16)
-    let nonce = [UInt8](repeating: 0x24, count: 12)
-    let aad = Array("header".utf8)
-    let plaintext = Array("payload".utf8)
-    let aead = try TLSCryptoProvider.makeAESGCM128(key: key.span)
-    let ciphertext = try aead.seal(plaintext.span, nonce: nonce.span, aad: aad.span)
-    let opened = try aead.open(ciphertext.span, nonce: nonce.span, aad: aad.span)
-    #expect(opened == plaintext)
-}
-
-@Test
-func pureSwiftProviderRoundTripsDTLSRecordProtection() throws {
-    let key = [UInt8](repeating: 0x42, count: 16)
-    let fixedIV = [UInt8](repeating: 0x24, count: 4)
-    let context = try TLSCryptoProvider.makeDTLSAES128RecordProtectionContext(
-        key: key,
-        fixedIV: fixedIV
-    )
-    let plaintext = Array("dtls record through SSLDTLS".utf8)
-    let explicitNonce: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 1]
-    let aad = [UInt8](repeating: 0xA5, count: 13)
-
-    let ciphertext = try context.seal(
-        plaintext: plaintext.span,
-        explicitNonce: explicitNonce,
-        aad: aad
-    )
-    var callerOwnedCiphertext = [UInt8](
-        repeating: 0,
-        count: try context.sealedByteCount(forPlaintextByteCount: plaintext.count)
-    )
-    try callerOwnedCiphertext.withUnsafeMutableBufferPointer { buffer in
-        var output = MutableSpan(_unsafeElements: buffer)
-        try context.seal(
-            plaintext: plaintext.span,
-            explicitNonce: explicitNonce,
-            aad: aad,
-            into: &output
-        )
-    }
-    #expect(callerOwnedCiphertext == ciphertext)
-    let opened = try context.open(ciphertext: ciphertext.span, aad: aad)
-    #expect(opened == plaintext)
-
-    var tampered = ciphertext
-    tampered[tampered.index(before: tampered.endIndex)] ^= 1
-    #expect(throws: DTLSRecordProtectionError.self) {
-        _ = try context.open(ciphertext: tampered.span, aad: aad)
-    }
-}
 
 @Test
 func dtlsFacadeTransfersApplicationDataInBothDirections() throws {
@@ -153,6 +35,29 @@ func dtlsFacadeTransfersApplicationDataInBothDirections() throws {
     #expect(clientOutput.applicationData == Array(serverPayload))
     #expect(clientOutput.datagramsToSend.isEmpty)
     #expect(clientOutput.anomalies.isEmpty)
+}
+
+@Test
+func dtlsFacadeRejectsTamperedApplicationData() throws {
+    let identity = validP256Identity()
+    let configuration = DTLSConfiguration(identity: identity)
+    let client = try DTLSClient(configuration: configuration)
+    let server = try DTLSServer(configuration: configuration)
+    let remoteAddress = ContiguousArray<UInt8>([127, 0, 0, 1, 0x1F, 0x90])
+    try completeDTLSHandshake(
+        client: client,
+        server: server,
+        remoteAddress: remoteAddress
+    )
+
+    let payload = ContiguousArray("authenticated payload".utf8)
+    var tampered = ContiguousArray(try client.send(payload.span))
+    tampered[tampered.index(before: tampered.endIndex)] ^= 0x01
+
+    let output = try server.receive(tampered.span, from: remoteAddress.span)
+    #expect(output.applicationData.isEmpty)
+    #expect(output.datagramsToSend.isEmpty)
+    #expect(output.anomalies == [.authenticationFailed])
 }
 
 @Test
@@ -306,7 +211,7 @@ func validRawServerIdentityInitializes() throws {
 }
 
 @Test
-func deterministicEd25519FixtureMatchesTheProvider() throws {
+func deterministicEd25519FixtureMatchesCanonicalPrimitive() throws {
     let seed = validRawIdentity().privateKey
     #expect(seed == [
         0x9D, 0x61, 0xB1, 0x9D, 0xEF, 0xFD, 0x5A, 0x60,
@@ -318,11 +223,6 @@ func deterministicEd25519FixtureMatchesTheProvider() throws {
     let directKey = try Ed25519PrivateKey(seed: ownedSeed.span)
     let derived = try directKey.publicKey()
     #expect(Array(derived) == Array(deterministicEd25519SubjectPublicKeyInfo().dropFirst(12)))
-    let signingKey = try TLSCryptoProvider.Ed25519.signingKey(rawRepresentation: seed.span)
-    let publicKey = TLSCryptoProvider.Ed25519.rawRepresentation(
-        of: TLSCryptoProvider.Ed25519.verifyingKey(for: signingKey)
-    )
-    #expect(publicKey == Array(deterministicEd25519SubjectPublicKeyInfo().dropFirst(12)))
 }
 
 @Test
@@ -394,7 +294,12 @@ func streamPeerCloseNotifyIsTerminalAndPostCloseDataIsRejected() throws {
         closeOutput = try client.receive(record.span)
     }
     #expect(closeOutput.peerClosed)
+    let responseRecords = try splitTLSRecords(
+        ContiguousArray(closeOutput.bytesToSend)
+    )
+    #expect(responseRecords.count == 1)
     #expect(!client.isEstablished)
+    #expect(!server.isEstablished)
 
     do {
         _ = try client.receive(ContiguousArray(encryptedBeforeClose).span)
@@ -408,6 +313,84 @@ func streamPeerCloseNotifyIsTerminalAndPostCloseDataIsRejected() throws {
     } catch let error {
         #expect(error == .connectionClosed)
     }
+}
+
+@Test
+func streamPeerCloseNotifyGeneratesValidResponse() throws {
+    let identity = validRawIdentity()
+    let server = try TLSServer(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey,
+        requireClientCertificate: true
+    ))
+    let client = try TLSClient(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey
+    ))
+
+    try completeRawHandshake(client: client, server: server)
+    let serverCloseRecords = try splitTLSRecords(
+        ContiguousArray(try server.close())
+    )
+    #expect(serverCloseRecords.count == 1)
+
+    var clientOutput = TLSOutput()
+    for record in serverCloseRecords {
+        clientOutput = try client.receive(record.span)
+    }
+    #expect(clientOutput.peerClosed)
+
+    let responseRecords = try splitTLSRecords(
+        ContiguousArray(clientOutput.bytesToSend)
+    )
+    #expect(responseRecords.count == 1)
+    var serverOutput = TLSOutput()
+    for record in responseRecords {
+        serverOutput = try server.receive(record.span)
+    }
+    #expect(serverOutput.peerClosed)
+    #expect(serverOutput.bytesToSend.isEmpty)
+}
+
+@Test
+func streamLocalCloseStillAcceptsPeerCloseNotify() throws {
+    let identity = validRawIdentity()
+    let server = try TLSServer(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey,
+        requireClientCertificate: true
+    ))
+    let client = try TLSClient(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey
+    ))
+
+    try completeRawHandshake(client: client, server: server)
+    let clientClose = try client.close()
+    let serverClose = try server.close()
+
+    let clientCloseRecords = try splitTLSRecords(ContiguousArray(clientClose))
+    let serverCloseRecords = try splitTLSRecords(ContiguousArray(serverClose))
+    #expect(clientCloseRecords.count == 1)
+    #expect(serverCloseRecords.count == 1)
+
+    var clientOutput = TLSOutput()
+    for record in serverCloseRecords {
+        clientOutput = try client.receive(record.span)
+    }
+    var serverOutput = TLSOutput()
+    for record in clientCloseRecords {
+        serverOutput = try server.receive(record.span)
+    }
+
+    #expect(clientOutput.peerClosed)
+    #expect(serverOutput.peerClosed)
+    #expect(clientOutput.bytesToSend.isEmpty)
+    #expect(serverOutput.bytesToSend.isEmpty)
 }
 
 @Test
