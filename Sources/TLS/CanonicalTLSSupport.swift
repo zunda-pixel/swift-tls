@@ -465,11 +465,16 @@ struct CanonicalTLSClientFactory: ~Copyable, Sendable {
     let peerCertificateValidator: (any TLS13ServerCertificateValidating)?
     let certificateValidator:
         (@Sendable ([Certificate]) throws(TLSError) -> PeerIdentity?)?
+    let resumptionPeerCertificates: [Certificate]
+    let resumptionPeerIdentity: PeerIdentity?
 
     init(
         configuration: TLSConfiguration,
         resumptionState: TLSResumptionState? = nil
     ) throws(TLSError) {
+        let resumptionPeerCertificates =
+            resumptionState?.authenticatedPeerCertificates ?? []
+        let resumptionPeerIdentity = resumptionState?.authenticatedPeerIdentity
         let instant = try CanonicalTLSConversion.verificationInstant()
         let random = try CanonicalTLSConversion.randomBytes(count: 32)
         let ephemeral: X25519PrivateKey
@@ -623,6 +628,8 @@ struct CanonicalTLSClientFactory: ~Copyable, Sendable {
         self.peerTrustProvider = peerTrustProvider
         self.peerCertificateValidator = pathValidator
         self.certificateValidator = configuration.certificateValidator
+        self.resumptionPeerCertificates = resumptionPeerCertificates
+        self.resumptionPeerIdentity = resumptionPeerIdentity
     }
 }
 
@@ -635,27 +642,22 @@ struct CanonicalTLSServerFactory: ~Copyable, Sendable {
     let peerCertificateValidator: (any TLS13ClientCertificateValidating)?
     let certificateValidator:
         (@Sendable ([Certificate]) throws(TLSError) -> PeerIdentity?)?
+    let resumptionPeerCertificates: [Certificate]
+    let resumptionPeerIdentity: PeerIdentity?
 
     init(
         configuration: TLSConfiguration,
         resumptionState: TLSResumptionState? = nil
     ) throws(TLSError) {
-        let resumptionIdentity: ContiguousArray<UInt8>
-        let resumptionPSK: ContiguousArray<UInt8>
-        let hasResumptionState = resumptionState != nil
+        let resumptionPeerCertificates =
+            resumptionState?.authenticatedPeerCertificates ?? []
+        let resumptionPeerIdentity = resumptionState?.authenticatedPeerIdentity
+        let coreResumptionState: TLS13ResumptionState?
         if let resumptionState {
-            resumptionIdentity = try resumptionState.copyTicketBytes()
-            resumptionPSK = try resumptionState.consumePSKBytes()
+            coreResumptionState = try resumptionState.takeCore()
         } else {
-            resumptionIdentity = []
-            resumptionPSK = []
+            coreResumptionState = nil
         }
-        let resumptionIssuedAt = resumptionState?.issuedAt
-        let resumptionLifetime = resumptionState?.lifetime
-        let resumptionAgeAdd = resumptionState?.ageAdd
-        let resumptionMaximumEarlyDataByteCount =
-            resumptionState?.maximumEarlyDataByteCount ?? 0
-        let resumptionApplicationProtocol = resumptionState?.applicationProtocol
         let localCertificateType = try CanonicalTLSConversion.preferredCertificateType(
             configuration.certificateTypes.local,
             role: "local"
@@ -768,15 +770,6 @@ struct CanonicalTLSServerFactory: ~Copyable, Sendable {
         }
         var localCredentialProvider: CanonicalTLSLocalCredentialProvider? = nil
         do {
-            // The canonical constructor copies the resumption bytes before it
-            // returns. The pointers are used only for that synchronous call;
-            // the backing arrays remain alive for the entire initializer.
-            let identityPointer = resumptionIdentity.withUnsafeBufferPointer {
-                $0.baseAddress
-            }
-            let pskPointer = resumptionPSK.withUnsafeBufferPointer {
-                $0.baseAddress
-            }
             let handshake: TLS13ServerHandshake
             if localCertificateType == .rawPublicKey {
                 if let identity {
@@ -796,18 +789,7 @@ struct CanonicalTLSServerFactory: ~Copyable, Sendable {
                     verificationInstant: instant,
                     applicationProtocolSelector: selector,
                     clientAuthentication: clientAuthentication,
-                    resumptionIdentity: hasResumptionState
-                        ? Span(_unsafeStart: identityPointer!, count: resumptionIdentity.count)
-                        : nil,
-                    resumptionPSK: hasResumptionState
-                        ? Span(_unsafeStart: pskPointer!, count: resumptionPSK.count)
-                        : nil,
-                    resumptionIssuedAt: resumptionIssuedAt,
-                    resumptionLifetime: resumptionLifetime,
-                    resumptionAgeAdd: resumptionAgeAdd,
-                    resumptionMaximumEarlyDataByteCount:
-                        resumptionMaximumEarlyDataByteCount,
-                    resumptionApplicationProtocol: resumptionApplicationProtocol
+                    resumptionState: consume coreResumptionState
                 )
             } else {
                 guard let identity else {
@@ -827,18 +809,7 @@ struct CanonicalTLSServerFactory: ~Copyable, Sendable {
                     verificationInstant: instant,
                     applicationProtocolSelector: selector,
                     clientAuthentication: clientAuthentication,
-                    resumptionIdentity: hasResumptionState
-                        ? Span(_unsafeStart: identityPointer!, count: resumptionIdentity.count)
-                        : nil,
-                    resumptionPSK: hasResumptionState
-                        ? Span(_unsafeStart: pskPointer!, count: resumptionPSK.count)
-                        : nil,
-                    resumptionIssuedAt: resumptionIssuedAt,
-                    resumptionLifetime: resumptionLifetime,
-                    resumptionAgeAdd: resumptionAgeAdd,
-                    resumptionMaximumEarlyDataByteCount:
-                        resumptionMaximumEarlyDataByteCount,
-                    resumptionApplicationProtocol: resumptionApplicationProtocol
+                    resumptionState: consume coreResumptionState
                 )
             }
             self.handshake = handshake
@@ -861,6 +832,8 @@ struct CanonicalTLSServerFactory: ~Copyable, Sendable {
         self.peerTrustProvider = peerTrustProvider
         self.peerCertificateValidator = peerCertificateValidator
         self.certificateValidator = configuration.certificateValidator
+        self.resumptionPeerCertificates = resumptionPeerCertificates
+        self.resumptionPeerIdentity = resumptionPeerIdentity
     }
 }
 
@@ -941,6 +914,15 @@ extension String {
 }
 
 extension TLS13HandshakeEngineError {
+    var isRecoverableRecordDestinationError: Bool {
+        switch self {
+        case .record(.outputTooSmall), .record(.overlappingInputAndOutput):
+            return true
+        default:
+            return false
+        }
+    }
+
     var facadeError: TLSError {
         switch self {
         case .invalidState: return .connectionClosed
@@ -952,6 +934,10 @@ extension TLS13HandshakeEngineError {
             return .verificationFailed(reason: "certificate verification failed")
         case .record(.authenticationFailed):
             return .verificationFailed(reason: "record authentication failed")
+        case .record(.outputTooSmall(let required, let actual)):
+            return .outputBufferTooSmall(required: required, actual: actual)
+        case .record(.overlappingInputAndOutput):
+            return .overlappingInputAndOutput
         case .output(.outOfBounds), .output(.negativeCount), .output(.offsetOverflow):
             return .bufferOverflow
         default:

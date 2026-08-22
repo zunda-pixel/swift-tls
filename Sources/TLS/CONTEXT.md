@@ -2,7 +2,7 @@
 Scope/role: the TLS/DTLS 1.3/1.2 session facade (`Sources/TLS`) over the canonical
 `swift-ssl` mechanisms; depended on by libp2p, WebRTC, and peer-connectivity for
 secure transport.
-Last reviewed: 2026-08-14
+Last reviewed: 2026-08-22
 
 Invariants and design intent that the code does not state structurally. Read this
 before changing the facade (`Sources/TLS`) or the engines. The currency is
@@ -77,7 +77,17 @@ This document is the repository-local source of truth for the package boundary.
 - Stream TLS exposes TLS 1.3 `NewSessionTicket` as encrypted output paired with
   one-shot `TLSResumptionState`. Client and server states are distinct: the
   client derives its state from the received ticket, while the server retains
-  the ticket identity and PSK needed to accept one resumption attempt.
+  the ticket identity and PSK needed to accept one resumption attempt. The
+  server facade consumes that core owner directly; ticket bytes and
+  `SecretBytes` are never materialized as facade arrays. The state also carries
+  whether the issuing connection authenticated the peer's CertificateVerify.
+  A ticket without that provenance cannot satisfy a later required-client-
+  certificate policy; the server rejects PSK selection and performs a fresh
+  full handshake instead. Server ClientHello processing makes the PSK decision
+  exactly once, and consumes the one-shot owner only after identity, age,
+  binder, ALPN, cipher, and authentication policy select resumption. External
+  credential suspension resumes after that decision without evaluating the
+  same state a second time.
 
 ## Security invariants (must hold; tests guard them)
 
@@ -137,6 +147,33 @@ or `Sendable` contract in this table.
 standard-library entropy entry point and writes directly into the same
 caller-owned `MutableSpan`; it is a platform capability branch, not a weaker
 synchronization or ownership contract.
+
+## TLS stream ownership and copy contract
+
+```mermaid
+flowchart LR
+    Plain["caller plaintext Span"] --> Seal["segmented AEAD"]
+    Seal --> Cipher["caller final ciphertext owner"]
+    Record["caller ciphertext Span"] --> Open["authenticate + decrypt"]
+    Open --> Output["caller final plaintext owner"]
+```
+
+- `TLSClient` and `TLSServer` destination APIs lend unpublished
+  `MutableSpan<UInt8>` storage through the facade mutex into `SSLTLS`. The
+  engine writes final record or plaintext bytes into that storage and returns
+  the initialized byte count.
+- Outbound application data is not staged as TLSInnerPlaintext. AEAD consumes
+  the borrowed payload plus the virtual content-type/padding suffix and writes
+  ciphertext/tag directly into the final record owner.
+- Inbound application data authenticates before publication and writes directly
+  into the final plaintext owner. Undersized, overlap, authentication, malformed
+  inner-content, and sequence-exhaustion failures do not advance record state.
+- Owned `TLSOutput` ranges are the compatibility and control-plane surface.
+  Their `[UInt8]` projections materialize only on explicit access and are not
+  used by `swift-tls-nio` application traffic.
+- Decrypted handshake, alert, ChangeCipherSpec, and ticket plaintext is consumed
+  through a scoped borrow and wiped before return. Only state that must outlive
+  the transition receives a bounded owner.
 
 ## DTLS ownership and copy contract
 

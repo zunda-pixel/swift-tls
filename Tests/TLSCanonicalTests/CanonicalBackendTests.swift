@@ -267,6 +267,349 @@ func streamFacadeCompletesRawKeyHandshakeAndTransfersApplicationData() throws {
 }
 
 @Test
+func streamFacadeResumesExternalCredentialAndSignatureCapabilities() throws {
+    let identity = validRawIdentity()
+    let server = try TLSServer(configuration: TLSConfiguration(
+        alpnProtocols: ["http/1.1"],
+        verifyPeer: false,
+        identity: nil,
+        certificateTypes: .rawPublicKey
+    ))
+    let client = try TLSClient(configuration: TLSConfiguration(
+        alpnProtocols: ["http/1.1"],
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey
+    ))
+
+    var clientToServer = try splitTLSRecords(
+        ContiguousArray(try client.startHandshake())
+    )
+    let clientHello = try #require(clientToServer.first)
+    clientToServer.removeFirst()
+    let credentialOutput = try server.receiveStep(clientHello.span)
+    guard case .credentialSelection(let credentialRequest)? =
+        credentialOutput.capabilityRequest
+    else {
+        throw TLSError.protocolFailure(
+            reason: "external server did not request a credential"
+        )
+    }
+
+    let credential = TLSCredential(
+        identifier: identity.credentialIdentifier,
+        rawPublicKey: identity.rawPublicKey,
+        certificateType: .rawPublicKey,
+        signatureScheme: .ed25519
+    )
+    let signatureOutput = try server.resume(
+        .credentialSelected(credentialRequest.token, credential)
+    )
+    guard case .signature(let signatureRequest)? =
+        signatureOutput.capabilityRequest
+    else {
+        throw TLSError.protocolFailure(
+            reason: "external server did not request a signature"
+        )
+    }
+
+    let seed = ContiguousArray(identity.privateKey)
+    let privateKey = try Ed25519PrivateKey(seed: seed.span)
+    let message = ContiguousArray(signatureRequest.message)
+    let signature = try privateKey.sign(message: message.span)
+    let resumedOutput = try server.resume(
+        .signature(signatureRequest.token, Array(signature))
+    )
+
+    var serverToClient = try splitTLSRecords(
+        ContiguousArray(resumedOutput.bytesToSend)
+    )
+    var iterations = 0
+    while !client.isEstablished || !server.isEstablished {
+        iterations += 1
+        guard iterations < 64 else {
+            throw TLSError.protocolFailure(
+                reason: "external capability handshake exceeded the test flight limit"
+            )
+        }
+        if !serverToClient.isEmpty {
+            let record = serverToClient.removeFirst()
+            let output = try client.receiveStep(record.span)
+            #expect(output.capabilityRequest == nil)
+            clientToServer.append(contentsOf: try splitTLSRecords(
+                ContiguousArray(output.bytesToSend)
+            ))
+        } else if !clientToServer.isEmpty {
+            let record = clientToServer.removeFirst()
+            let output = try server.receiveStep(record.span)
+            #expect(output.capabilityRequest == nil)
+            serverToClient.append(contentsOf: try splitTLSRecords(
+                ContiguousArray(output.bytesToSend)
+            ))
+        } else {
+            throw TLSError.protocolFailure(
+                reason: "external capability handshake stalled"
+            )
+        }
+    }
+
+    #expect(client.isEstablished)
+    #expect(server.isEstablished)
+}
+
+@Test
+func streamDirectDestinationsAreTransactionalAndRetryable() throws {
+    let identity = validRawIdentity()
+    let server = try TLSServer(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey
+    ))
+    let client = try TLSClient(configuration: TLSConfiguration(
+        verifyPeer: false,
+        identity: identity,
+        certificateTypes: .rawPublicKey
+    ))
+    try completeRawHandshake(client: client, server: server)
+
+    let plaintext = ContiguousArray("direct destination".utf8)
+    let recordByteCount = try TLSRecordSizing.encryptedApplicationRecordByteCount(
+        plaintextByteCount: plaintext.count
+    )
+    var undersizedRecord = ContiguousArray<UInt8>(
+        repeating: 0xA5,
+        count: recordByteCount - 1
+    )
+    do {
+        try undersizedRecord.withUnsafeMutableBufferPointer { buffer in
+            var destination = MutableSpan(
+                _unsafeStart: buffer.baseAddress!,
+                count: buffer.count
+            )
+            _ = try client.send(plaintext.span, into: &destination)
+        }
+        Issue.record("an undersized record destination was accepted")
+    } catch let error as TLSError {
+        #expect(error == .outputBufferTooSmall(
+            required: recordByteCount,
+            actual: recordByteCount - 1
+        ))
+    } catch {
+        Issue.record("unexpected record destination error: \(error)")
+    }
+    #expect(client.isEstablished)
+
+    var encrypted = ContiguousArray<UInt8>(
+        repeating: 0,
+        count: recordByteCount
+    )
+    let writtenByteCount = try encrypted.withUnsafeMutableBufferPointer { buffer in
+        var destination = MutableSpan(
+            _unsafeStart: buffer.baseAddress!,
+            count: buffer.count
+        )
+        return try client.send(plaintext.span, into: &destination)
+    }
+    #expect(writtenByteCount == recordByteCount)
+
+    let innerByteCount = try TLSRecordSizing.maximumInnerPlaintextByteCount(
+        recordByteCount: recordByteCount
+    )
+    var undersizedPlaintext = ContiguousArray<UInt8>(
+        repeating: 0xA5,
+        count: innerByteCount - 1
+    )
+    do {
+        try undersizedPlaintext.withUnsafeMutableBufferPointer { buffer in
+            var destination = MutableSpan(
+                _unsafeStart: buffer.baseAddress!,
+                count: buffer.count
+            )
+            _ = try server.receive(
+                encrypted.span,
+                applicationDataInto: &destination
+            )
+        }
+        Issue.record("an undersized plaintext destination was accepted")
+    } catch let error as TLSError {
+        #expect(error == .outputBufferTooSmall(
+            required: innerByteCount,
+            actual: innerByteCount - 1
+        ))
+    } catch {
+        Issue.record("unexpected plaintext destination error: \(error)")
+    }
+    #expect(server.isEstablished)
+    #expect(undersizedPlaintext.allSatisfy { $0 == 0xA5 })
+
+    var opened = ContiguousArray<UInt8>(repeating: 0, count: innerByteCount)
+    let result = try opened.withUnsafeMutableBufferPointer { buffer in
+        var destination = MutableSpan(
+            _unsafeStart: buffer.baseAddress!,
+            count: buffer.count
+        )
+        return try server.receive(
+            encrypted.span,
+            applicationDataInto: &destination
+        )
+    }
+    #expect(result.applicationDataByteCount == plaintext.count)
+    #expect(Array(opened.prefix(plaintext.count)) == Array(plaintext))
+    #expect(server.isEstablished)
+
+    var undersizedClose = ContiguousArray<UInt8>(
+        repeating: 0xA5,
+        count: TLSRecordSizing.closeNotifyRecordByteCount - 1
+    )
+    do {
+        try undersizedClose.withUnsafeMutableBufferPointer { buffer in
+            var destination = MutableSpan(
+                _unsafeStart: buffer.baseAddress!,
+                count: buffer.count
+            )
+            _ = try server.close(into: &destination)
+        }
+        Issue.record("an undersized close_notify destination was accepted")
+    } catch let error as TLSError {
+        #expect(error == .outputBufferTooSmall(
+            required: TLSRecordSizing.closeNotifyRecordByteCount,
+            actual: TLSRecordSizing.closeNotifyRecordByteCount - 1
+        ))
+    } catch {
+        Issue.record("unexpected close_notify destination error: \(error)")
+    }
+    #expect(server.isEstablished)
+
+    var closeNotify = ContiguousArray<UInt8>(
+        repeating: 0,
+        count: TLSRecordSizing.closeNotifyRecordByteCount
+    )
+    let closeByteCount = try closeNotify.withUnsafeMutableBufferPointer { buffer in
+        var destination = MutableSpan(
+            _unsafeStart: buffer.baseAddress!,
+            count: buffer.count
+        )
+        return try server.close(into: &destination)
+    }
+    #expect(closeByteCount == TLSRecordSizing.closeNotifyRecordByteCount)
+    #expect(!server.isEstablished)
+
+    let closeInnerByteCount = try TLSRecordSizing.maximumInnerPlaintextByteCount(
+        recordByteCount: closeByteCount
+    )
+    var closePlaintext = ContiguousArray<UInt8>(
+        repeating: 0,
+        count: closeInnerByteCount
+    )
+    let closeResult = try closePlaintext.withUnsafeMutableBufferPointer { buffer in
+        var destination = MutableSpan(
+            _unsafeStart: buffer.baseAddress!,
+            count: buffer.count
+        )
+        return try client.receive(
+            closeNotify.span,
+            applicationDataInto: &destination
+        )
+    }
+    #expect(closeResult.applicationDataByteCount == 0)
+    #expect(closeResult.output.peerClosed)
+    #expect(
+        closeResult.output.bytesToSendByteCount
+            == TLSRecordSizing.closeNotifyRecordByteCount
+    )
+    #expect(closePlaintext.allSatisfy { $0 == 0 })
+    #expect(!client.isEstablished)
+}
+
+@Test
+func streamOutputRetainsCanonicalOwnerForScopedBorrows() throws {
+    let client = try TLSClient(configuration: TLSConfiguration(
+        verifyPeer: false,
+        certificateTypes: .rawPublicKey
+    ))
+    let output = try client.startHandshakeOutput()
+    #expect(output.bytesToSendByteCount > 0)
+
+    var firstBorrowedAddress: UInt?
+    var firstBorrowedByteCount = 0
+    output.forEachBytesToSend { bytes in
+        firstBorrowedByteCount += bytes.count
+        bytes.bytes.withUnsafeBytes { rawBytes in
+            firstBorrowedAddress = UInt(bitPattern: rawBytes.baseAddress)
+        }
+    }
+    var secondBorrowedAddress: UInt?
+    output.forEachBytesToSend { bytes in
+        bytes.bytes.withUnsafeBytes { rawBytes in
+            secondBorrowedAddress = UInt(bitPattern: rawBytes.baseAddress)
+        }
+    }
+    #expect(firstBorrowedByteCount == output.bytesToSendByteCount)
+    #expect(firstBorrowedAddress == secondBorrowedAddress)
+
+    let compatibilityBytes = output.bytesToSend
+    let compatibilityAddress = compatibilityBytes.withUnsafeBytes { bytes in
+        UInt(bitPattern: bytes.baseAddress)
+    }
+    #expect(compatibilityBytes.count == output.bytesToSendByteCount)
+    #expect(compatibilityAddress != firstBorrowedAddress)
+}
+
+@Test
+func streamRecordSizingDerivesDirectDestinationsFromCanonicalTLSLimits() throws {
+    #expect(
+        try TLSRecordSizing.encryptedApplicationRecordByteCount(
+            plaintextByteCount: 0
+        ) == TLSRecordSizing.recordHeaderByteCount
+            + TLSRecordSizing.innerContentTypeByteCount
+            + TLSRecordSizing.authenticationTagByteCount
+    )
+    #expect(
+        try TLSRecordSizing.encryptedApplicationRecordByteCount(
+            plaintextByteCount: TLSRecordSizing.maximumApplicationDataByteCount
+        ) == TLSRecordSizing.recordHeaderByteCount
+            + TLSRecordSizing.maximumApplicationDataByteCount
+            + TLSRecordSizing.innerContentTypeByteCount
+            + TLSRecordSizing.authenticationTagByteCount
+    )
+
+    var encryptedRecord = ContiguousArray<UInt8>([
+        0x17, 0x03, 0x03, 0x00, 0x11,
+    ])
+    encryptedRecord.append(contentsOf: repeatElement(0, count: 17))
+    #expect(
+        try TLSRecordSizing.plaintextDestinationByteCount(
+            forRecord: encryptedRecord.span
+        ) == 1
+    )
+
+    let plaintextHandshake = ContiguousArray<UInt8>([
+        0x16, 0x03, 0x03, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00,
+    ])
+    #expect(
+        try TLSRecordSizing.plaintextDestinationByteCount(
+            forRecord: plaintextHandshake.span
+        ) == 0
+    )
+
+    let malformedLength = ContiguousArray<UInt8>([
+        0x17, 0x03, 0x03, 0x00, 0x11, 0x00,
+    ])
+    do {
+        _ = try TLSRecordSizing.plaintextDestinationByteCount(
+            forRecord: malformedLength.span
+        )
+        Issue.record("a record with a mismatched declared length was accepted")
+    } catch let error {
+        #expect(
+            error == .protocolFailure(
+                reason: "TLS record length does not match its header"
+            )
+        )
+    }
+}
+
+@Test
 func streamPeerCloseNotifyIsTerminalAndPostCloseDataIsRejected() throws {
     let identity = validRawIdentity()
     let server = try TLSServer(configuration: TLSConfiguration(

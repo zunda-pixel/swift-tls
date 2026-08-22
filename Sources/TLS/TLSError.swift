@@ -21,6 +21,10 @@ public enum TLSError: Error, Equatable, Sendable {
     case invalidConfiguration(reason: String)
     /// An input byte buffer exceeded an internal safety bound (DoS protection).
     case bufferOverflow
+    /// Caller-owned destination storage cannot hold the complete TLS result.
+    case outputBufferTooSmall(required: Int, actual: Int)
+    /// Caller-owned input and output storage overlap across a non-aliasing API.
+    case overlappingInputAndOutput
     /// A read/receive was attempted concurrently with another in-flight receive.
     case concurrentReceiveNotAllowed
     /// A DTLS handshake flight exhausted its bounded retransmission budget.

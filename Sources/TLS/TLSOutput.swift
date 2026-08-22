@@ -1,33 +1,35 @@
 import SSLCore
 import SSLTLS
 
-/// The compatibility result of feeding received bytes into a stream session.
+/// The owned result of feeding bytes into a stream TLS session.
 ///
-/// `swift-ssl` keeps one owned byte backing and checked ranges for every batch.
-/// This value materializes arrays only at the public compatibility boundary;
-/// the canonical mechanism and its internal adapters remain range based.
+/// The canonical owner and its checked ranges are retained until a caller asks
+/// for the compatibility arrays. Transport adapters should use the scoped
+/// `forEach` borrows to avoid materializing an intermediate `[UInt8]`.
 public struct TLSOutput: Sendable {
-    /// Bytes to write back to the peer over the TLS byte stream (handshake
-    /// responses, encrypted alerts). Empty when there is nothing to send.
-    public let bytesToSend: [UInt8]
+    private let storage: OwnedBytes
+    private let bytesToSendRanges: ContiguousArray<Range<Int>>
+    private let applicationDataRanges: ContiguousArray<Range<Int>>
 
-    /// Decrypted application data received from the peer. Empty when none.
-    public let applicationData: [UInt8]
+    /// Bytes to write back to the peer. Accessing this compatibility property
+    /// materializes a new array; transport adapters should use
+    /// ``forEachBytesToSend(_:)``.
+    public var bytesToSend: [UInt8] {
+        materialize(ranges: bytesToSendRanges)
+    }
 
-    /// `true` iff the handshake completed during this `receive(_:)` call.
+    /// Decrypted application data. Accessing this compatibility property
+    /// materializes a new array; transport adapters should use
+    /// ``forEachApplicationData(_:)``.
+    public var applicationData: [UInt8] {
+        materialize(ranges: applicationDataRanges)
+    }
+
+    public let bytesToSendByteCount: Int
+    public let applicationDataByteCount: Int
     public let handshakeComplete: Bool
-
-    /// `true` iff the receive path reports a peer close_notify in this call.
     public let peerClosed: Bool
-
-    /// `true` iff a TLS 1.3 NewSessionTicket was accepted in this call. The
-    /// move-only state is retrieved from the session with
-    /// ``TLSClient/takeResumptionState()``.
     public let sessionTicketReceived: Bool
-
-    /// A terminal external capability request, if the TLS engine suspended
-    /// after producing this output batch. The caller must answer it with the
-    /// matching token before calling `resume(_:)`.
     public let capabilityRequest: TLSCapabilityRequest?
 
     public init(
@@ -38,54 +40,156 @@ public struct TLSOutput: Sendable {
         sessionTicketReceived: Bool = false,
         capabilityRequest: TLSCapabilityRequest? = nil
     ) {
-        self.bytesToSend = bytesToSend
-        self.applicationData = applicationData
+        var combined = [UInt8]()
+        combined.reserveCapacity(bytesToSend.count + applicationData.count)
+        combined.append(contentsOf: bytesToSend)
+        combined.append(contentsOf: applicationData)
+
+        var wireRanges = ContiguousArray<Range<Int>>()
+        if !bytesToSend.isEmpty {
+            wireRanges.append(0..<bytesToSend.count)
+        }
+        var plaintextRanges = ContiguousArray<Range<Int>>()
+        if !applicationData.isEmpty {
+            plaintextRanges.append(
+                bytesToSend.count..<(bytesToSend.count + applicationData.count)
+            )
+        }
+        self.init(
+            storage: OwnedBytes(consuming: combined),
+            bytesToSendRanges: wireRanges,
+            applicationDataRanges: plaintextRanges,
+            handshakeComplete: handshakeComplete,
+            peerClosed: peerClosed,
+            sessionTicketReceived: sessionTicketReceived,
+            capabilityRequest: capabilityRequest
+        )
+    }
+
+    /// Borrows each contiguous wire range synchronously from the canonical
+    /// owner. A yielded span must not escape the closure.
+    public borrowing func forEachBytesToSend<Failure: Error>(
+        _ body: (Span<UInt8>) throws(Failure) -> Void
+    ) throws(Failure) {
+        try forEach(bytesToSendRanges, body)
+    }
+
+    /// Borrows each contiguous plaintext range synchronously from the
+    /// canonical owner. A yielded span must not escape the closure.
+    public borrowing func forEachApplicationData<Failure: Error>(
+        _ body: (Span<UInt8>) throws(Failure) -> Void
+    ) throws(Failure) {
+        try forEach(applicationDataRanges, body)
+    }
+
+    init(
+        storage: consuming OwnedBytes,
+        bytesToSendRanges: consuming ContiguousArray<Range<Int>> = [],
+        applicationDataRanges: consuming ContiguousArray<Range<Int>> = [],
+        handshakeComplete: Bool = false,
+        peerClosed: Bool = false,
+        sessionTicketReceived: Bool = false,
+        capabilityRequest: TLSCapabilityRequest? = nil
+    ) {
+        let wireByteCount = bytesToSendRanges.reduce(into: 0) {
+            $0 += $1.count
+        }
+        let plaintextByteCount = applicationDataRanges.reduce(into: 0) {
+            $0 += $1.count
+        }
+        self.storage = storage
+        self.bytesToSendRanges = bytesToSendRanges
+        self.applicationDataRanges = applicationDataRanges
+        self.bytesToSendByteCount = wireByteCount
+        self.applicationDataByteCount = plaintextByteCount
         self.handshakeComplete = handshakeComplete
         self.peerClosed = peerClosed
         self.sessionTicketReceived = sessionTicketReceived
         self.capabilityRequest = capabilityRequest
     }
-}
 
-enum CanonicalTLSProjection {
-    static func array(from bytes: borrowing OwnedBytes) -> [UInt8] {
-        bytes.withBorrowedBytes { span in
-            var result: [UInt8] = []
-            result.reserveCapacity(span.count)
-            var index = 0
-            while index < span.count {
-                result.append(span[index])
-                index += 1
+    init(applicationData: consuming OwnedBytes) {
+        var ranges = ContiguousArray<Range<Int>>()
+        if !applicationData.isEmpty {
+            ranges.append(0..<applicationData.count)
+        }
+        self.init(
+            storage: applicationData,
+            applicationDataRanges: ranges
+        )
+    }
+
+    func settingCapabilityRequest(
+        _ capabilityRequest: TLSCapabilityRequest
+    ) -> TLSOutput {
+        TLSOutput(
+            storage: storage,
+            bytesToSendRanges: bytesToSendRanges,
+            applicationDataRanges: applicationDataRanges,
+            handshakeComplete: handshakeComplete,
+            peerClosed: peerClosed,
+            sessionTicketReceived: sessionTicketReceived,
+            capabilityRequest: capabilityRequest
+        )
+    }
+
+    func settingPeerClosed() -> TLSOutput {
+        TLSOutput(
+            storage: storage,
+            bytesToSendRanges: bytesToSendRanges,
+            applicationDataRanges: applicationDataRanges,
+            handshakeComplete: handshakeComplete,
+            peerClosed: true,
+            sessionTicketReceived: sessionTicketReceived,
+            capabilityRequest: capabilityRequest
+        )
+    }
+
+    private borrowing func forEach<Failure: Error>(
+        _ ranges: borrowing ContiguousArray<Range<Int>>,
+        _ body: (Span<UInt8>) throws(Failure) -> Void
+    ) throws(Failure) {
+        try storage.withBorrowedBytes { bytes throws(Failure) in
+            var index = ranges.startIndex
+            while index < ranges.endIndex {
+                let range = ranges[index]
+                try body(bytes.extracting(range))
+                ranges.formIndex(after: &index)
             }
-            return result
         }
     }
 
+    private borrowing func materialize(
+        ranges: borrowing ContiguousArray<Range<Int>>
+    ) -> [UInt8] {
+        var result = [UInt8]()
+        let byteCount = ranges.reduce(into: 0) { $0 += $1.count }
+        result.reserveCapacity(byteCount)
+        forEach(ranges) { bytes in
+            bytes.bytes.withUnsafeBytes { source in
+                result.append(contentsOf: source)
+            }
+        }
+        return result
+    }
+}
+
+enum CanonicalTLSProjection {
     static func output(
-        _ output: borrowing TLS13HandshakeOutput
+        _ output: consuming TLS13HandshakeOutput
     ) throws(TLSError) -> TLSOutput {
-        var bytesToSend: [UInt8] = []
-        var applicationData: [UInt8] = []
+        var bytesToSendRanges = ContiguousArray<Range<Int>>()
+        var applicationDataRanges = ContiguousArray<Range<Int>>()
         var handshakeComplete = false
-        let peerClosed = false
 
         for action in output.actions {
             switch action {
             case .emitRecordBytes(let range):
-                try output.bytes.withBorrowedBytes { bytes throws(TLSError) in
-                    let slice = bytes.extracting(range.offset..<range.endOffset)
-                    append(slice, to: &bytesToSend)
-                }
+                bytesToSendRanges.append(range.offset..<range.endOffset)
             case .deliverApplicationData(let range, _):
-                try output.bytes.withBorrowedBytes { bytes throws(TLSError) in
-                    let slice = bytes.extracting(range.offset..<range.endOffset)
-                    append(slice, to: &applicationData)
-                }
-            case .sendAlert(let alert):
-                // `sendAlert` describes an alert emitted by this endpoint.
-                // It is not evidence that the peer sent close_notify; the
-                // stream core currently exposes no peer-close action here.
-                _ = alert
+                applicationDataRanges.append(range.offset..<range.endOffset)
+            case .sendAlert:
+                break
             case .handshakeComplete:
                 handshakeComplete = true
             case .handshakeConfirmed, .earlyDataAccepted, .earlyDataRejected:
@@ -94,10 +198,10 @@ enum CanonicalTLSProjection {
         }
 
         return TLSOutput(
-            bytesToSend: bytesToSend,
-            applicationData: applicationData,
-            handshakeComplete: handshakeComplete,
-            peerClosed: peerClosed
+            storage: output.bytes,
+            bytesToSendRanges: bytesToSendRanges,
+            applicationDataRanges: applicationDataRanges,
+            handshakeComplete: handshakeComplete
         )
     }
 
@@ -108,36 +212,15 @@ enum CanonicalTLSProjection {
         case .output(let output):
             return try self.output(output)
         case .suspended(let request, let output):
-            var projected = try self.output(output)
-            projected = TLSOutput(
-                bytesToSend: projected.bytesToSend,
-                applicationData: projected.applicationData,
-                handshakeComplete: projected.handshakeComplete,
-                peerClosed: projected.peerClosed,
-                sessionTicketReceived: projected.sessionTicketReceived,
-                capabilityRequest: TLSCapabilityRequest(core: request)
+            return try self.output(output).settingCapabilityRequest(
+                TLSCapabilityRequest(core: request)
             )
-            return projected
-        }
-    }
-
-    private static func append(_ bytes: Span<UInt8>, to output: inout [UInt8]) {
-        var index = 0
-        while index < bytes.count {
-            output.append(bytes[index])
-            index += 1
         }
     }
 
     static func bytesToSend(
-        _ output: borrowing TLS13HandshakeOutput
+        _ output: consuming TLS13HandshakeOutput
     ) throws(TLSError) -> [UInt8] {
         try self.output(output).bytesToSend
-    }
-
-    static func applicationData(
-        _ output: borrowing TLS13HandshakeOutput
-    ) throws(TLSError) -> [UInt8] {
-        try self.output(output).applicationData
     }
 }

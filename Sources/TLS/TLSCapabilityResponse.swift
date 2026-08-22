@@ -10,6 +10,18 @@ public enum TLSCapabilityResponse: Sendable, Hashable {
     case signature(TLSCapabilityToken, [UInt8])
     case signatureRejected(TLSCapabilityToken)
 
+    public var token: TLSCapabilityToken {
+        switch self {
+        case .peerTrustAccepted(let token),
+             .peerTrustRejected(let token),
+             .credentialUnavailable(let token),
+             .signatureRejected(let token),
+             .credentialSelected(let token, _),
+             .signature(let token, _):
+            token
+        }
+    }
+
     func core(
         verificationInstant: VerificationInstant
     ) throws(TLSError) -> TLS13CapabilityResponse {

@@ -47,6 +47,8 @@ bytes, timers, identity/trust capabilities, and one typed facade error.
 - TLS 1.3 NewSessionTicket issuance and one-shot PSK resumption state for
   stream clients and servers
 - `Span<UInt8>` input lets adapters feed byte views without pre-materializing `Data`
+- Direct `MutableSpan<UInt8>` destinations let transport adapters allocate the
+  final ciphertext/plaintext owner and avoid facade payload copies
 - Swift 6 strict concurrency (`Sendable`, lock-based facade)
 
 ### DTLS 1.2 WebRTC profile
@@ -74,6 +76,19 @@ fingerprint binding are supplied by the caller (WebRTC owns its signaling-bound
 identity policy); this facade does not select BoringSSL, CryptoKit, or a host-only
 certificate backend.
 
+## TLS stream ownership
+
+The direct stream APIs seal and open application records into unpublished
+caller-owned destinations. Segmented AEAD borrows application bytes and writes
+the content-type/padding suffix without staging TLSInnerPlaintext. Compatibility
+`[UInt8]` accessors remain available, but materialize only when explicitly read;
+`swift-tls-nio` uses the direct destination path.
+
+Session resumption also transfers the one-shot ticket/secret owner directly
+into the next client or server. A server state carries authenticated-peer
+provenance, so a ticket issued without client CertificateVerify cannot bypass a
+later mTLS requirement.
+
 ## DTLS zero-copy benchmark
 
 The canonical DTLS send path encrypts directly into its final wire-record owner.
@@ -97,7 +112,7 @@ encrypted-fragment materialization. See the
 
 ## Requirements
 
-- Swift 6.4 development snapshot `2026-07-23` (tools version `6.4`)
+- Swift 6.4 development snapshot `2026-08-14` (tools version `6.4`)
 - macOS 26+ / iOS 26+ / tvOS 26+ / watchOS 26+ / visionOS 26+
 
 ## Installation
@@ -138,21 +153,21 @@ same `Synchronization.Mutex` contract on Native, WASM, and Embedded.
 
 ```bash
 # Normal WASI (run from this package directory)
-TOOLCHAINS=org.swift.64202607231a \
+TOOLCHAINS=org.swift.64202608141a \
 SWIFT_NETWORKING_WASM=1 \
 swift run \
     --package-path ../swift-webrtc \
-    --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-23-a_wasm \
+    --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-08-14-a_wasm \
     --build-system swiftbuild \
     --configuration release \
     WebRTCPlatformIntegrationProbe
 
 # Embedded WASI (run from this package directory)
-TOOLCHAINS=org.swift.64202607231a \
+TOOLCHAINS=org.swift.64202608141a \
 SWIFT_NETWORKING_EMBEDDED=1 \
 swift run \
     --package-path ../swift-webrtc \
-    --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-23-a_wasm-embedded \
+    --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-08-14-a_wasm-embedded \
     --build-system swiftbuild \
     --configuration release \
     -debug-info-format none \
@@ -210,7 +225,9 @@ try await tcp.send(try tls.close())
 property of a stable `[UInt8]` (or `Bytes`) binding. A span is borrowed only for
 the synchronous call. DTLS send seals directly into its final record owner, and
 DTLS receive does not materialize the encrypted datagram before authentication.
-Stream TLS owns buffering according to its record-stream contract.
+Stream TLS additionally exposes direct destination APIs used by transport
+adapters to write final ciphertext/plaintext without compatibility-array
+materialization.
 
 ### DTLS 1.2 client (UDP)
 
@@ -315,7 +332,10 @@ paired `TLSResumptionState`. Deliver the bytes to the client. The client reports
 `TLSOutput.sessionTicketReceived` and exposes its own state through
 `TLSClient.takeResumptionState()`. Construct the next client and server session
 with their respective states; each state is one-shot and is protected by its own
-`Mutex` until consumed.
+`Mutex` until consumed. The owner is transferred into `swift-ssl` without
+materializing ticket or PSK arrays. If a server later requires a client
+certificate, a state without authenticated-client provenance is not selected
+for PSK resumption; the connection performs a fresh full handshake.
 
 ```text
 first server ── sendNewSessionTicket ──> ticket bytes ──> first client

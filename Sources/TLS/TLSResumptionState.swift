@@ -15,14 +15,24 @@ public final class TLSResumptionState: Sendable {
     public let ageAdd: UInt32
     public let maximumEarlyDataByteCount: UInt32
     public let applicationProtocol: TLS13ApplicationProtocol?
+    public let peerCertificateAuthenticated: Bool
+    public let authenticatedPeerCertificates: [Certificate]
+    public let authenticatedPeerIdentity: PeerIdentity?
 
-    init(core: consuming TLS13ResumptionState) {
+    init(
+        core: consuming TLS13ResumptionState,
+        authenticatedPeerCertificates: [Certificate],
+        authenticatedPeerIdentity: PeerIdentity?
+    ) {
         cipherSuite = core.cipherSuite
         issuedAt = core.issuedAt
         lifetime = core.lifetime
         ageAdd = core.ageAdd
         maximumEarlyDataByteCount = core.maximumEarlyDataByteCount
         applicationProtocol = core.applicationProtocol
+        peerCertificateAuthenticated = core.peerCertificateAuthenticated
+        self.authenticatedPeerCertificates = authenticatedPeerCertificates
+        self.authenticatedPeerIdentity = authenticatedPeerIdentity
         storage = Mutex(Storage(core: consume core))
     }
 
@@ -36,49 +46,4 @@ public final class TLSResumptionState: Sendable {
         return try result.get()
     }
 
-    func copyTicketBytes() throws(TLSError) -> ContiguousArray<UInt8> {
-        let result: Result<ContiguousArray<UInt8>, TLSError> = storage.withLock { state in
-            guard state.core != nil else {
-                return .failure(.invalidConfiguration(reason: "TLS resumption state was consumed"))
-            }
-            return .success(state.core!.withTicketBytes { bytes in
-                var result = ContiguousArray<UInt8>()
-                result.reserveCapacity(bytes.count)
-                var index = 0
-                while index < bytes.count {
-                    result.append(bytes[index])
-                    index += 1
-                }
-                return result
-            })
-        }
-        return try result.get()
-    }
-
-    func consumePSKBytes() throws(TLSError) -> ContiguousArray<UInt8> {
-        let result: Result<ContiguousArray<UInt8>, TLSError> = storage.withLock { state in
-            guard var core = state.core.take() else {
-                return .failure(.invalidConfiguration(reason: "TLS resumption state was consumed"))
-            }
-            do {
-                let secret = try core.consumePSK()
-                let bytes = try secret.withBorrowedBytes { input throws(SecretMemoryError) in
-                    var output = ContiguousArray<UInt8>()
-                    output.reserveCapacity(input.count)
-                    var index = 0
-                    while index < input.count {
-                        output.append(input[index])
-                        index += 1
-                    }
-                    return output
-                }
-                state.core = consume core
-                return .success(bytes)
-            } catch {
-                state.core = consume core
-                return .failure(.invalidConfiguration(reason: "invalid TLS resumption PSK"))
-            }
-        }
-        return try result.get()
-    }
 }
