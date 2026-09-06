@@ -131,7 +131,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/1amageek/swift-ssl.git",
-            revision: "25b28cbc9da59730fc135a190004eb99d0337b52"
+            .upToNextMinor(from: "0.4.0")
         ),
         .package(
             url: "https://github.com/1amageek/swift-networking.git",

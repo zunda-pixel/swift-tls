@@ -2,7 +2,7 @@
 
 Pure Swift session facade for TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)), DTLS 1.2 WebRTC ([RFC 6347](https://www.rfc-editor.org/rfc/rfc6347)), and QUIC TLS. The currency is `[UInt8]` / `Span<UInt8>`; this is an Embedded-first package.
 
-> **Release status.** Current release: `2.0.1`.
+> **Release status.** Current release: `2.1.0`.
 
 ## Ecosystem responsibility
 
@@ -123,7 +123,7 @@ Add swift-tls to your `Package.swift`:
 dependencies: [
     .package(
         url: "https://github.com/1amageek/swift-tls.git",
-        from: "2.0.1"
+        from: "2.1.0"
     ),
 ]
 ```
