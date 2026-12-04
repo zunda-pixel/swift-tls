@@ -10,7 +10,7 @@ import DTLSRecordCore
 import SSLDTLS
 
 extension DTLSConfiguration {
-    func makeDTLSEngineConfiguration() throws(TLSError) -> DTLSEngineConfiguration {
+    func makeDTLSEngineConfiguration(isClient: Bool = false) throws(TLSError) -> DTLSEngineConfiguration {
         guard identity.keyType == .ecdsaP256 else {
             throw .invalidConfiguration(reason: "DTLS requires an ECDSA P-256 identity")
         }
@@ -21,7 +21,9 @@ extension DTLSConfiguration {
         try DTLSSignatureOperations.validatePrivateKey(privateKey)
 
         var engine = DTLSEngineConfiguration(
-            supportedCipherSuites: [.ecdheEcdsaWithAes128GcmSha256],
+            supportedCipherSuites: isClient
+                ? [.ecdheEcdsaWithAes128GcmSha256, .ecdheRsaWithAes128GcmSha256]
+                : [.ecdheEcdsaWithAes128GcmSha256],
             srtpProtectionProfiles: srtp?.wireProtectionProfiles,
             requireClientCertificate: requireClientCertificate,
             certificateChainDER: [leaf.der],
@@ -55,15 +57,20 @@ extension DTLSConfiguration {
         ) throws(DTLSEngineError) -> [UInt8] in
             try DTLSSignatureOperations.sign(data: data, privateKey: privateKey)
         }
-        engine.verifyPeerSignature = { @Sendable (
+        engine.supportedPeerSignatureSchemes = isClient
+            ? [.ecdsa_secp256r1_sha256, .rsa_pkcs1_sha256]
+            : [.ecdsa_secp256r1_sha256]
+        engine.verifyPeerSignatureWithScheme = { @Sendable (
             chain: [[UInt8]],
             signature: [UInt8],
-            data: [UInt8]
+            data: [UInt8],
+            scheme: SignatureScheme
         ) throws(DTLSEngineError) -> Bool in
             try DTLSSignatureOperations.verifyPeerSignature(
                 certificateChain: chain,
                 signature: signature,
-                data: data
+                data: data,
+                scheme: scheme
             )
         }
 

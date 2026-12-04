@@ -130,8 +130,8 @@ let package = Package(
     products: packageProducts,
     dependencies: [
         .package(
-            url: "https://github.com/1amageek/swift-ssl.git",
-            .upToNextMinor(from: "0.4.0")
+            url: "https://github.com/zunda-pixel/swift-ssl.git",
+            revision: "86d5ce7b65180bccb1c84cc51c8d496bbe6e47e6"
         ),
         .package(
             url: "https://github.com/1amageek/swift-networking.git",

@@ -25,7 +25,7 @@ public final class DTLSClient: Sendable {
 
     /// Creates a DTLS client with the given configuration.
     public init(configuration: DTLSConfiguration) throws(TLSError) {
-        let engineConfig = try configuration.makeDTLSEngineConfiguration()
+        let engineConfig = try configuration.makeDTLSEngineConfiguration(isClient: true)
         let created: DTLSClientEngine
         do {
             created = try DTLSClientEngine(configuration: engineConfig)

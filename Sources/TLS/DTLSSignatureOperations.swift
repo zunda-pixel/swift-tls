@@ -3,6 +3,7 @@ import SSLCrypto
 import SSLASN1
 import SSLX509
 import SSLDTLS
+import TLSWireCore
 
 enum DTLSSignatureOperations {
     static func validatePrivateKey(_ bytes: [UInt8]) throws(TLSError) {
@@ -34,13 +35,31 @@ enum DTLSSignatureOperations {
     static func verifyPeerSignature(
         certificateChain: [[UInt8]],
         signature: [UInt8],
-        data: [UInt8]
+        data: [UInt8],
+        scheme: SignatureScheme = .ecdsa_secp256r1_sha256
     ) throws(DTLSEngineError) -> Bool {
         guard let leaf = certificateChain.first else {
             throw .verificationFailed(reason: "DTLS peer presented no certificate")
         }
         let subjectPublicKeyInfo = try parseCertificateEntry(leaf)
-        guard subjectPublicKeyInfo.isP256 else {
+        if scheme == .rsa_pkcs1_sha256 {
+            guard subjectPublicKeyInfo.isRSA else {
+                throw .verificationFailed(reason: "RSA signature requires an RSA peer key")
+            }
+            do {
+                let digest = try sha256(data)
+                return try subjectPublicKeyInfo.withPublicKeyBytes { bytes throws(CryptoInputError) in
+                    let key = try RSAPublicKey(pkcs1DER: bytes)
+                    return try RSAPKCS1v15.verify(
+                        signature: signature.span, messageHash: digest.span,
+                        publicKey: key, hash: .sha256
+                    )
+                }
+            } catch {
+                throw .verificationFailed(reason: "DTLS RSA peer signature verification failed")
+            }
+        }
+        guard scheme == .ecdsa_secp256r1_sha256, subjectPublicKeyInfo.isP256 else {
             throw .verificationFailed(reason: "DTLS peer key is not ECDSA P-256")
         }
         do {
